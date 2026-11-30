@@ -12,12 +12,12 @@ décrivent la soumission « With MCP ».
 1. Déployer la version à tester sur l'URL canonique
    `https://mcp.magileads.io/mcp`, avec `MCP_HTTP_AUTH=oauth` (ou `both` si les
    clients existants ont encore besoin des clés API). Définir
-   `MCP_TOOL_PROFILE=public` pour le catalogue public : 32 outils métier
+   `MCP_TOOL_PROFILE=public` pour le catalogue public : 33 outils métier
    dédiés restent accessibles, les trois outils génériques
    (`list_api_endpoints`, `magileads_get`, `magileads_request`) sont masqués.
-   Le profil par défaut `full` expose 35 outils métier, plus 4 outils de compte
-   en HTTP OAuth privé (39 au total). Les connexions par clé API ont quatre outils
-   de signatures et accèdent à 39 outils dans `full` ou 36 dans `public`.
+   Le profil par défaut `full` expose 36 outils métier, plus 4 outils de compte
+   en HTTP OAuth privé (40 au total). Les connexions par clé API ont quatre outils
+   de signatures et accèdent à 40 outils dans `full` ou 37 dans `public`.
    Sur une même URL, ce profil s'applique à tous les clients HTTP.
    Garder
    `MCP_ALLOW_API_KEY_QUERY=false` pour éviter les clés dans les URL et les logs.
@@ -69,7 +69,7 @@ distincte par client.
   Il produit automatiquement le HTML requis par l'API pour les contenus en texte
   seul, en conservant les variables de personnalisation et les retours à la ligne.
   Ce choix réduit le risque de revue, mais **ne garantit pas**
-  l'approbation. Les 32 outils doivent encore être testés avec un compte
+  l'approbation. Les 33 outils doivent encore être testés avec un compte
   de démonstration et leurs réponses auditées pour les données personnelles.
   Les six outils de copie, partage et filtrage global utilisent le même contrat
   métier autorisé (250 routes depuis la 0.15.0). Les copies/partages exigent `confirm:true` et des destinataires

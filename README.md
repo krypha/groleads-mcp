@@ -53,7 +53,7 @@ authorized target, without asserting that missing delegation is the sole cause.
 | `run_google_maps_targeting` | `search`, `locations?`, `contact_list_name`, `max_links?`, `max_results?`, `confirm?` | local plan; `confirm:true` generates **+** extracts |
 | `list_contact_lists` | `name?` (filter), `limit?` (1–200, default 25) | `{ total, lists[] }` |
 | `get_contact_list_status` | `contact_list_id` | `{ id, name, contacts, emails, companies, jobs[] }` |
-| `list_contact_fields` | `contact_list_id` | `{ fields[] }` — each `{ data_field_id, identifier, label, type }` |
+| `list_contact_fields` | `contact_list_id` | `{ fields[] }` — each `{ data_field_id, identifier, label, type, readonly, can_edit_value }` |
 | `add_contact_to_list` | `contact_list_id`, `properties:[{field,value}]`, `confirm?` | imports one contact — **dry-run until `confirm:true`** |
 | `import_contacts_to_list` | `contact_list_id`, `contacts:[{email,first_name,…}]` (1–500), `confirm?` | imports a JSON batch in one upload — **dry-run until `confirm:true`** |
 | `create_email_model` | `name`, `subject`, `text?`, `html?`, `folder_id?`, `tags_ids?`, `confirm?` | saves a template without sending — **local dry-run until `confirm:true`** |
@@ -81,8 +81,9 @@ authorized target, without asserting that missing delegation is the sole cause.
 | `query_contacts` | `contact_list_id`, `filter?`, `sort?`, `per_page?` (1–50), `page?` | `{ total, contacts[] }` — resolved field names, capped at 50 |
 | `search_contacts` | `contact_list_id`, `query`, `per_page?` (1–50), `page?` | `{ total, contacts[] }` — resolved field names, capped at 50 |
 | `list_prm_statuses` | *(none)* | `{ statuses[] }` — default + custom pipeline statuses |
-| `query_prm_contacts` | `status?`, `only_positive?`, `search?`, `options?`, `per_page?` (1–50), `page?` | `{ total, contacts[] }` — capped at 50 |
+| `query_prm_contacts` | `column?` (v5 label/key), `status?`, `only_positive?`, `search?`, `options?`, `per_page?` (1–50), `page?` | `{ total, contacts[], column?, applied_filter? }` — capped at 50 |
 | `get_prm_contact` | `contact_id` | `{ status, scoring, programmations[], calls[], history[] }` |
+| `get_prm_contact_replies` | `contact_id`, `reply_id?`, `page?`, `per_page?` (1–10), `body_offset?`, `body_limit?` | received replies from full history, newest first; default latest reply; explicit body continuation |
 | `list_prm_nurturings` | *(none)* | `{ nurturings[] }` |
 | `list_api_endpoints` | `search?`, `method?`, `reads_only?`, `writes_only?`, `limit?` | `{ endpoints[] }` — authorized business endpoints and explicit scopes |
 | `magileads_get` | `path`, `query?` | raw JSON — GET any indexed endpoint (read-only) |
@@ -226,6 +227,14 @@ restoration. It tests the local stdio MCP and real API, not deployed HTTP OAuth.
 `company`, or `first_name`, plus `data_field_id`, `label`, and `type`). Use those readable
 identifiers in both contact imports and filters.
 
+Each field also exposes `readonly` and `can_edit_value` (null if the API omits the
+metadata). A field with `readonly:true`, such as computed email status, remains
+filterable but cannot be manually imported or edited. Dedicated single/batch imports
+and generic contact-property/bulk-set writes reject these fields before sending a
+mutation. Field-definition sharing rights do not override this restriction. Generic
+writes that set contact properties require both `mcp:read` (to check `/data-fields`)
+and `mcp:write`; status-only PRM updates still need only `mcp:write`.
+
 `add_contact_to_list` resolves each `{ field, value }` property to the exact Magileads
 body `{ properties:[{ data_field_id, value }] }` after confirmation, then calls
 `POST /contact-lists/{contact_list_id}/contact`. It returns a dry run by default; pass
@@ -340,25 +349,38 @@ paginate, and never dump giant raw payloads.
 
 ## Querying the PRM / pipeline (read-only)
 
-Four **read-only** tools expose the **PRM** (Magileads' CRM / prospection pipeline) so an
+Five **read-only** tools expose the **PRM** (Magileads' CRM / prospection pipeline) so an
 agent can see where each prospect stands. No writes — no status changes, notes, calls,
 exclusions, LinkedIn sends, imports, or deletes.
 
 - `list_prm_statuses` — the pipeline's statuses (built-in ones like `opener`/`answerer`, plus
   the account's custom statuses with their ids/names/colors). This is the referential that
-  maps a contact's `custom_status` id to a name.
+  maps a contact's `custom_status` id to a name. Also returns `column_key`, French/English
+  `display_names` matching v5, and the column filter.
 - `query_prm_contacts` — browse PRM contacts. Convenience filters: `status` (a default key, a
   custom-status name, or its id), `only_positive`, and `search` (across all fields); or pass a
   raw Magileads `options` object. Contacts come back with resolved names, status/custom_status
   (name + color), `is_positive`, `score`, and `new_reply`. **Capped at 50 rows.**
+  Prefer `column` for a board column: use a discovered key (`status:opener`, `custom:42`)
+  or displayed label (`Ouvreurs`, or a custom name). This uses the v5 filters and default
+  sort for the active account. System columns exclude custom-assigned contacts when
+  any custom column is visible. Extra UI filters are not inferred; supply `options.filter`,
+  which is AND-combined without flattening nested OR groups. Do not combine `column`
+  with the legacy, inclusive `status` filter. Shared-owner boards are not selected by this parameter.
 - `get_prm_contact` — one prospect's full record: resolved properties, status, `is_positive`,
   `score`/`amount`/`probability`, an aggregated engagement `scoring`
   (opens/clicks/answers/±/invites), `calls`, `programmations` (per-campaign
   unsubscribed/blacklisted/excluded flags + scoring), and the reply/interaction `history`.
+- `get_prm_contact_replies` — reads `contact_profile.history` from the same contact endpoint,
+  selecting `history_type:"reply"` with content in `reply`, before paging. Sent messages
+  (`history_type:"sent"`, body in `message`), events and notes are excluded. Defaults to
+  the latest received reply, even if it falls beyond the profile tool's first 30 history
+  entries. Use `page`/`per_page` for older replies and `reply_id` plus `body_offset` to
+  follow `next_body_offset` for a long body. At most 40,000 body characters per call.
 - `list_prm_nurturings` — the account's nurturing sequences.
 
-> **Read-only, deliberately.** `get_prm_contact` does **not** pass the API's
-> `set_new_reply_read` flag, so viewing a prospect never marks their replies as read.
+> **Read-only, deliberately.** Both contact profile/reply tools explicitly pass
+> `set_new_reply_read=false`, so viewing a prospect does not mark their replies as read.
 > **Notes** are not part of the profile response. Dedicated note endpoints can be discovered
 > and called through the generic API tools; they may also appear as items inside `history`.
 
@@ -526,9 +548,9 @@ permission checks, error codes, and acceptance tests. It follows the backend's
 
 Account switching is **automatic** for HTTP OAuth (`oauth` or `both`) with
 `MCP_TOOL_PROFILE=full`. There is no activation variable and no new secret.
-OAuth clients get up to 39 tools, filtered by their scopes. API-key clients and
-stdio have 39 tools, including four signature tools. The public profile exposes
-32 tools over OAuth and 36 with API keys. No switch capability is added
+OAuth clients get up to 40 tools, filtered by their scopes. API-key clients and
+stdio have 40 tools, including four signature tools. The public profile exposes
+33 tools over OAuth and 37 with API keys. No switch capability is added
 to those other modes. Existing OAuth authorizations remain usable without a
 new consent page or a forced reconnection. `get_active_account` accepts
 `mcp:read` **or** `mcp:write`; listing accounts requires read, while selection and
@@ -584,7 +606,7 @@ refuse to start unless all five required OAuth settings are present.
 | --- | --- |
 | `MCP_HTTP_AUTH` | `oauth` (default), `api_key`, or `both`. |
 | `MCP_ALLOW_API_KEY_QUERY` | `false` (default); opt in to URL keys only for clients unable to send a header. |
-| `MCP_TOOL_PROFILE` | `full` (default: up to 39 tools per auth mode) or `public` (32 OAuth tools, 36 with API keys). Actual OAuth tools are filtered by scopes. |
+| `MCP_TOOL_PROFILE` | `full` (default: up to 40 tools per auth mode) or `public` (33 OAuth tools, 37 with API keys). Actual OAuth tools are filtered by scopes. |
 | `OAUTH_ISSUER` | Required for OAuth modes; authorization-server issuer, equal to JWT `iss`. |
 | `OAUTH_MCP_RESOURCE` | Required for OAuth modes; primary resource URL, e.g. `https://mcp.magileads.io/mcp`. Actual OAuth host authorization comes from private resource discovery, with no local fallback. |
 | `OAUTH_API_RESOURCE` | Required for OAuth modes; API resource/audience requested during token exchange; must differ from the MCP resource. |
@@ -899,10 +921,10 @@ developer mode, then submitted as a remote MCP-only plugin to the public
 directory. See the [ChatGPT deployment and submission guide](docs/chatgpt-publication.md)
 for the OAuth smoke test, public-domain verification (`OPENAI_APPS_CHALLENGE_TOKEN`),
 review materials, and test cases. Set `MCP_TOOL_PROFILE=public` for submission:
-it exposes the 32 dedicated business tools over OAuth while hiding the three generic API
+it exposes the 33 dedicated business tools over OAuth while hiding the three generic API
 passthrough and four account-control tools. The default `full` profile exposes
-up to 39 tools for private HTTP OAuth integrations. API-key and stdio clients
-get 39 tools, with signature tools available in place of OAuth account switching.
+up to 40 tools for private HTTP OAuth integrations. API-key and stdio clients
+get 40 tools, with signature tools available in place of OAuth account switching.
 Connecting privately does not publish the plugin.
 
 ## Connect to a Hermes Agent

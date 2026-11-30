@@ -357,6 +357,7 @@ export type DataField = {
   id: number;
   name: string;
   identifier: string;
+  readonly?: boolean;
   possible_values?: string[] | null;
   [key: string]: unknown;
 };
@@ -688,13 +689,13 @@ export async function queryPrmContacts(optionsJson: string, page: number): Promi
   const first = await api<ContactsPage>(`/prm/contacts${q}`, { method: "GET" });
   if (page <= 1) return first;
   const path = cursorPagePath(first.current_page, page);
-  if (!path) return first;
+  if (!path || !/^\/prm\/contacts\/[^/]+\/page\/\d+$/.test(path)) throw new Error("The API did not return a valid PRM pagination cursor.");
   return api<ContactsPage>(`${path}${q}`, { method: "GET" });
 }
 
 /** Fetch one PRM contact's full profile (`GET /prm/contact/{id}` → contact_profile). */
 export async function getPrmContact(contactId: number): Promise<Raw> {
-  const data = await api<{ contact_profile: Raw }>(`/prm/contact/${contactId}`, { method: "GET" });
+  const data = await api<{ contact_profile: Raw }>(`/prm/contact/${contactId}?set_new_reply_read=false`, { method: "GET" });
   return data.contact_profile;
 }
 

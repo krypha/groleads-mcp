@@ -1,4 +1,9 @@
 /** Repeated in initialization and tool descriptions: hosts may read either. */
+export const DATA_FIELD_GUIDANCE =
+  "Before proposing or performing manual contact-value edits or imports, inspect list_contact_fields. " +
+  "Fields with readonly:true (can_edit_value:false), such as computed email status, cannot be set manually. " +
+  "They remain usable for reading and filtering. Do not confuse field-definition sharing permissions with contact-value editability.";
+
 export const USER_FACING_GUIDANCE =
   "Use neutral, reseller-compatible wording in user-facing replies. Refer to 'your account', " +
   "'the platform' and 'the platform administrator'. Use a service/reseller brand only when explicitly " +

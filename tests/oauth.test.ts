@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { AccountContext } from "../src/oauth/account-context.js";
 import { CALLABLE_ENDPOINTS, matchEndpoint } from "../src/endpoints.js";
-import { ACCOUNT_SWITCHING_GUIDANCE, CREATION_GUIDANCE, USER_FACING_GUIDANCE } from "../src/instructions.js";
+import { ACCOUNT_SWITCHING_GUIDANCE, CREATION_GUIDANCE, DATA_FIELD_GUIDANCE, USER_FACING_GUIDANCE } from "../src/instructions.js";
 
 async function start(handler: http.RequestListener): Promise<{ server: http.Server; origin: string }> {
   const server = http.createServer(handler);
@@ -52,7 +52,8 @@ const resourceAcl = [{ sharing_type_to: "User", read_permission: true, write_per
   { sharing_type_to: "Team", read_permission: true, write_permission: false, delete_permission: false, ids_list: [3], name: "Existing team" }];
 let resourceProfileSharing: unknown = resourceAcl;
 const variablePreferences = new Map<number, unknown>();
-let variableFields: { id: number; identifier: string; name: string; identifier_placeholder?: string }[] | undefined;
+let variableFields: { id: number; identifier: string; name: string; identifier_placeholder?: string; readonly?: boolean }[] | undefined;
+let prmFixture: { defaults: unknown[]; custom: unknown[]; history: unknown[]; cursor?: string | null } | undefined;
 const accountContexts = new Map<string, AccountContext>();
 const delegationDeadlines = new Map<string, number>();
 let accountClock = 0; // Fake API time only; never alters HTTP/JWT timers.
@@ -332,6 +333,18 @@ const api = await start(async (req, res) => {
     if (apiMode === "forbidden") return respond(res, 403, { state_message: "unauthorized_model" });
     if (!hasExchangedScope(req, endpoint.scope)) return respond(res, 401, { state_message: "insufficient_scope" });
     const url = new URL(req.url || "/", "http://localhost");
+    if (prmFixture && req.method === "GET") {
+      if (url.pathname === "/prm/status") return respond(res, 200, { status: prmFixture.defaults });
+      if (url.pathname === "/prm/status/custom") return respond(res, 200, { status: prmFixture.custom });
+      if (/^\/prm\/contact\/\d+$/.test(url.pathname)) return respond(res, 200, {
+        contact_profile: { id: 81, history: prmFixture.history, properties: [] },
+      });
+      if (/^\/prm\/contacts(?:\/[^/]+\/page\/\d+)?$/.test(url.pathname)) return respond(res, 200, {
+        number_of_results: 2, number_of_pages: 2,
+        current_page: prmFixture.cursor === undefined ? "https://not-contacted.invalid/prm/contacts/fixture/page/1" : prmFixture.cursor,
+        results: [{ id: url.pathname.endsWith("/2") ? 82 : 81, properties: [] }],
+      });
+    }
     if (req.method === "POST" && url.pathname === "/contact-lists/42/contacts" && contentType.startsWith("multipart/form-data")) {
       if (bulkImportUnavailable) return respond(res, 503, { state_message: "service_unavailable" });
       return respond(res, 200, { state: true });
@@ -479,14 +492,14 @@ test("switching is automatic only for private HTTP OAuth; API keys and public pr
     const before = accountControlCalls.length;
     const listed = await keyRpc(instance.origin, undefined, "tools/list", undefined, { Authorization: `Bearer ${bearer}` });
     const tools = (await listed.json() as { result: { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] } }).result.tools;
-    expect(tools).toHaveLength(39);
+    expect(tools).toHaveLength(40);
     expect(tools.find((tool) => tool.name === "create_email_model")?.inputSchema.properties.account_revision).toBeDefined();
     expect(accountControlCalls.length).toBe(before);
     const standard = await rpc("tools/list", bearer);
-    expect((await standard.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(39);
+    expect((await standard.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(40);
     for (const response of [await keyRpc(instance.origin, "key-alpha", "tools/list")]) {
       const data = await response.json() as { result: { tools: { name: string }[] } };
-      expect(data.result.tools).toHaveLength(39);
+      expect(data.result.tools).toHaveLength(40);
       expect(data.result.tools.some((tool) => tool.name === "switch_account")).toBe(false);
     }
     const hidden = await keyRpc(instance.origin, "key-alpha", "tools/call", { name: "switch_account", arguments: { user_id: 42, confirm: true } });
@@ -975,10 +988,11 @@ test("generic preflight derives all endpoint scopes and leaves write previews lo
   for (const row of CALLABLE_ENDPOINTS) {
     const path = row.path.replace(/\{[^}]+\}/g, "7");
     const body = row.method === "PUT" && row.path === "/users/me" ? { datafields_replacement: [] } : undefined;
+    const scopes = row.path.endsWith("/bulk-set") ? ["mcp:read", "mcp:write"] : [row.scope];
     expect(preflightToolCall("magileads_request", { method: row.method, path, body }))
-      .toEqual({ scopes: [row.scope], exchange: !row.write });
+      .toEqual({ scopes, exchange: !row.write });
     expect(preflightToolCall("magileads_request", { method: row.method, path, body, confirm: true }))
-      .toEqual({ scopes: [row.scope], exchange: true });
+      .toEqual({ scopes, exchange: true });
   }
 });
 
@@ -1246,7 +1260,7 @@ test("dedicated and generic contact search both request the read scope", async (
 });
 
 test("metadata is available at both RFC and bare paths with CORS", async () => {
-  expect(toolAccessTable().size).toBe(43);
+  expect(toolAccessTable().size).toBe(44);
   for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
     const response = await fetch(`${mcpOrigin}${path}`);
     expect(response.status).toBe(200);
@@ -1269,6 +1283,103 @@ async function resourceCall(bearer: string, name: string, args: Record<string, u
   try { data = JSON.parse(result.content[0].text); } catch { data = { error: result.content[0].text }; }
   return { result, data };
 }
+
+test("PRM column discovery and queries match the v5 board, including custom columns and nested filters", async () => {
+  const bearer = await token("mcp:read");
+  prmFixture = { defaults: [{ status: "opener", visible: true }, { status: "to_call", visible: true }],
+    custom: [{ id: 42, name: "À qualifier", visible: true }], history: [] };
+  try {
+    const listed = await resourceCall(bearer, "list_prm_statuses");
+    expect(listed.data.statuses[0]).toMatchObject({ key: "opener", column_key: "status:opener", display_names: { fr: "Ouvreurs" } });
+    const queried = await resourceCall(bearer, "query_prm_contacts", {
+      column: "Ouvreurs", options: { filter: { mode: "or", values: [
+        { field_name: "is_positive", type: "equals", value: "true" },
+        { field_name: "new_reply", type: "equals", value: "true" },
+      ] } }, per_page: 1, page: 2,
+    });
+    expect(queried.result.isError).not.toBe(true);
+    expect(queried.data.contacts[0].id).toBe(82);
+    expect(queried.data.applied_filter).toEqual({ mode: "and", values: [
+      { mode: "or", values: [{ field_name: "is_positive", type: "equals", value: "true" }, { field_name: "new_reply", type: "equals", value: "true" }] },
+      { field_name: "status", type: "equals", value: "opener" },
+      { field_name: "custom_status", type: "does_not_exist", value: "" },
+    ] });
+    const call = businessCalls.at(-1)!;
+    const url = new URL(call.path, apiOrigin);
+    expect(url.pathname).toBe("/prm/contacts/fixture/page/2");
+    expect(JSON.parse(url.searchParams.get("options")!).sort).toEqual({ field_name: "last_reply_or_status_changed_date", sort_direction: "desc" });
+    const custom = await resourceCall(bearer, "query_prm_contacts", { column: "À qualifier" });
+    expect(custom.data.applied_filter.values).toEqual([{ field_name: "custom_status", type: "equals", value: "42" }]);
+    await resourceCall(bearer, "query_prm_contacts", { column: "À rappeler" });
+    expect(JSON.parse(new URL(businessCalls.at(-1)!.path, apiOrigin).searchParams.get("options")!).sort.field_name).toBe("last_call");
+    for (const cursor of [null, "https://invalid.test/contact-lists/42/contacts/cursor/page/1"]) {
+      prmFixture.cursor = cursor;
+      const invalid = await resourceCall(bearer, "query_prm_contacts", { column: "opener", page: 2 });
+      expect(invalid.result.isError).toBe(true);
+      expect(invalid.result.content[0].text).toContain("pagination cursor");
+    }
+  } finally { prmFixture = undefined; }
+});
+
+test("reply tool reads only inbound replies after 60 events, paginates long bodies and never marks read", async () => {
+  const bearer = await token("mcp:read");
+  prmFixture = { defaults: [], custom: [], history: [
+    ...Array.from({ length: 60 }, (_, id) => ({ id, history_type: "event" })),
+    { id: 61, history_type: "reply", date: "2026-11-29", reply: "old reply" },
+    { id: 62, history_type: "reply", date: "2026-11-30", reply: "abcdefghij", reply_to: { subject: "Question" } },
+    { id: 63, history_type: "sent", message: "outbound" },
+  ] };
+  try {
+    const before = businessCalls.length;
+    const latest = await resourceCall(bearer, "get_prm_contact_replies", { contact_id: 81, body_limit: 4 });
+    expect(latest.result.isError).not.toBe(true);
+    expect(latest.data).toMatchObject({ total_replies: 2, marked_read: false, next_page: 2,
+      replies: [{ id: 62, subject: "Question", body: "abcd", body_length: 10, next_body_offset: 4, body_truncated: true }] });
+    expect(businessCalls.slice(before).map((call) => `${call.method} ${call.path}`)).toEqual(["GET /prm/contact/81?set_new_reply_read=false"]);
+    const remainder = await resourceCall(bearer, "get_prm_contact_replies", { contact_id: 81, reply_id: 62, body_offset: 4 });
+    expect(remainder.data.replies[0]).toMatchObject({ body: "efghij", next_body_offset: null, body_truncated: false });
+    expect((await resourceCall(bearer, "get_prm_contact_replies", { contact_id: 81, page: 2 })).data.replies[0].id).toBe(61);
+    const profile = await resourceCall(bearer, "get_prm_contact", { contact_id: 81 });
+    expect(profile.data).toMatchObject({ history_truncated: true, replies_count: 2, history_count: 63 });
+    const invalid = await resourceCall(bearer, "get_prm_contact_replies", { contact_id: 81, per_page: 10, body_limit: 20000 });
+    expect(invalid.result.isError).toBe(true);
+    prmFixture.history = [];
+    expect((await resourceCall(bearer, "get_prm_contact_replies", { contact_id: 81 })).data.replies).toEqual([]);
+  } finally { prmFixture = undefined; }
+});
+
+test("read-only fields are exposed and block dedicated imports and generic contact mutations before writes", async () => {
+  const bearer = await token("mcp:read mcp:write");
+  variableFields = [{ id: 1, identifier: "email", name: "Email", readonly: false },
+    { id: 2, identifier: "email_status", name: "Email status", readonly: true }];
+  try {
+    const listed = await resourceCall(bearer, "list_contact_fields", { contact_list_id: 42 });
+    expect(listed.data.fields).toEqual([
+      expect.objectContaining({ data_field_id: 1, readonly: false, can_edit_value: true }),
+      expect.objectContaining({ data_field_id: 2, readonly: true, can_edit_value: false }),
+    ]);
+    const before = businessCalls.length;
+    for (const [name, args] of [
+      ["add_contact_to_list", { contact_list_id: 42, properties: [{ field: "email_status", value: "valid" }] }],
+      ["import_contacts_to_list", { contact_list_id: 42, contacts: [{ email: "test@example.invalid", email_status: "valid" }] }],
+      ...[ ["PUT", "/contact-lists/42/contacts/81"], ["PUT", "/prm/contact/81"], ["POST", "/prm/contacts"],
+        ["POST", "/prm/contacts/user/7"], ["POST", "/contact-lists/42/contact"], ["PUT", "/contact-lists/42/datafields/2/bulk-set"]]
+        .map(([method, path]) => ["magileads_request", { method, path, body: { properties: [{ data_field_id: 2, value: "valid" }] } }]),
+    ] as [string, Record<string, unknown>][]) {
+      const result = await resourceCall(bearer, name, { ...args, confirm: true });
+      expect(result.result.isError).toBe(true);
+      expect(result.result.content[0].text).toContain("read-only");
+    }
+    expect(businessCalls.slice(before).every((call) => call.method === "GET")).toBe(true);
+    expect(exchanges.at(-1)?.scope).toBe("mcp:read mcp:write");
+    const accepted = await resourceCall(bearer, "magileads_request", {
+      method: "PUT", path: "/prm/contact/81", body: { properties: [{ data_field_id: 1, value: "test@example.invalid" }] }, confirm: true,
+    });
+    expect(accepted.result.isError).not.toBe(true);
+    expect(businessCalls.at(-1)).toMatchObject({ method: "PUT", path: "/prm/contact/81", bearer: "Bearer exchanged-mcp:read+mcp:write" });
+    expect(preflightToolCall("magileads_request", { method: "PUT", path: "/prm/contact/81", body: { status: "opener" }, confirm: true }).scopes).toEqual(["mcp:write"]);
+  } finally { variableFields = undefined; }
+});
 
 test("resource mutation previews are local and never exchange or read the account", async () => {
   const bearer = await token("mcp:read mcp:write");
@@ -1544,6 +1655,7 @@ test("tool declarations compute route-scope unions for composite tools", () => {
   expect(scopesForTool(table.get("run_google_maps_targeting")!)).toEqual(["mcp:read", "mcp:write"]);
   expect(scopesForTool(table.get("extract_maps_search")!)).toEqual(["mcp:write"]);
   expect(scopesForTool(table.get("search_contacts")!)).toEqual(["mcp:read"]);
+  expect(scopesForTool(table.get("get_prm_contact_replies")!)).toEqual(["mcp:read"]);
   expect(scopesForTool(table.get("get_variable_replacements")!)).toEqual(["mcp:read"]);
   expect(scopesForTool(table.get("set_variable_replacements")!)).toEqual(["mcp:read", "mcp:write"]);
   for (const name of ["share_resource", "copy_contacts_across_lists"]) expect(scopesForTool(table.get(name)!)).toEqual(["mcp:read", "mcp:write"]);
@@ -1561,7 +1673,7 @@ test("public plugin tool annotations match private-account and open-world behavi
     } }[] };
   };
   const tools = payload.result.tools;
-  expect(tools).toHaveLength(39);
+  expect(tools).toHaveLength(40);
   const openWorld = new Set([
     "generate_maps_search_urls", "extract_maps_search", "run_google_maps_targeting", "magileads_request",
     "get_active_account", "list_switchable_accounts", "switch_account", "return_to_original_account",
@@ -2235,9 +2347,12 @@ test("public profile keeps dedicated tools but hides the generic passthrough", a
     for (const name of ["create_email_model", "add_contact_to_list", "extract_maps_search", "run_google_maps_targeting"]) {
       expect(tools.find((tool) => tool.name === name)?.description).toContain(CREATION_GUIDANCE);
     }
-    expect(names).toHaveLength(32);
+    expect(names).toHaveLength(33);
     expect(names).toContain("import_contacts_to_list");
-    for (const tool of tools) expect(tool.description).toContain(USER_FACING_GUIDANCE);
+    for (const tool of tools) {
+      expect(tool.description).toContain(USER_FACING_GUIDANCE);
+      expect(tool.description).toContain(DATA_FIELD_GUIDANCE);
+    }
     expect(names).toContain("run_google_maps_targeting");
     expect(names).toContain("add_contact_to_list");
     expect(names).toContain("create_email_model");
@@ -2267,7 +2382,7 @@ test("public profile keeps dedicated tools but hides the generic passthrough", a
     expect(hiddenResult.error !== undefined || hiddenResult.result?.isError === true).toBe(true);
     expect(exchanges.length).toBe(beforeExchanges);
     const keyListed = await keyRpc(origin, "key-alpha", "tools/list");
-    expect((await keyListed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(36);
+    expect((await keyListed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(37);
   } finally {
     await close(server);
   }
@@ -2335,7 +2450,7 @@ test("custom reseller hosts work with API keys in api_key and both modes without
         expect((await initialized.json() as { result: { serverInfo: { name: string } } }).result.serverInfo.name).toBe("magileads-mcp");
         const listed = await keyRpc(origin, "key-alpha", "tools/list", undefined, { Host: host });
         expect(listed.status).toBe(200);
-        expect((await listed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(39);
+        expect((await listed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(40);
         // The hostname is an alias, not an account selector: two keys keep their identities on either host.
         for (const [key, id] of [["key-alpha", 71], ["key-beta", 72]] as const) {
           const result = await keyRpc(origin, key, "tools/call", { name: "get_account_overview", arguments: {} }, { Host: host });
