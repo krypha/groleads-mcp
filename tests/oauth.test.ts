@@ -42,6 +42,9 @@ const apiBearers: string[] = [];
 const apiKeys: string[] = [];
 const businessCalls: { method: string; path: string; bearer: string; body?: unknown; contentType?: string }[] = [];
 const emailSignatureCalls: { method: string; path: string; key: string; body?: unknown }[] = [];
+const folderCalls: { method: string; path: string; key: string; body?: unknown }[] = [];
+const folderFixtures = new Map<number, Record<string, unknown>>();
+let folderMode: "normal" | "unavailable" | "unauthorized" | "malformed" | "refused" = "normal";
 let resourceCopyFailureId: number | undefined;
 let resourceCopyFailureStatus = 403;
 let bulkImportUnavailable = false;
@@ -291,6 +294,30 @@ const api = await start(async (req, res) => {
     if (!hasExchangedScope(req, "mcp:read")) return respond(res, 401, {});
     return respond(res, 200, { user_profile: { id: 7, first_name: "Test", last_name: "User", subscriptions: {}, datafields_replacement: variablePreferences.get(7) ?? null } });
   }
+  if (/^\/folders(?:\/\d+)?$/.test(req.url || "")) {
+    const key = String(req.headers["x-api-key"] ?? "");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+    folderCalls.push({ method: req.method || "", path: req.url!, key, body });
+    if (!["key-alpha", "key-beta"].includes(key) || folderMode === "unauthorized") return respond(res, 401, { state_message: "unauthorized" });
+    if (folderMode === "malformed") return respond(res, 200, {});
+    if (folderMode === "refused") return respond(res, 200, { state: false, state_message: "unauthorized_folder" });
+    if (folderMode === "unavailable" && req.method !== "GET") return respond(res, 503, { state_message: "service_unavailable" });
+    const folderId = Number(req.url?.split("/")[2]);
+    if (req.method === "GET" && req.url === "/folders") return respond(res, 200, {
+      state: true, folders: key === "key-beta" ? [{ id: 71, name: "Other account", type: "ContactList" }] : [...folderFixtures.values()],
+    });
+    const folder = folderFixtures.get(folderId);
+    if (req.method === "GET") return folder ? respond(res, 200, { state: true, folder_profile: folder }) : respond(res, 404, { state_message: "folder_does_not_exist" });
+    if (req.method === "POST") {
+      const id = Math.max(100, ...folderFixtures.keys()) + 1;
+      folderFixtures.set(id, { ...body, id, items: [], number_of_items: 0 });
+      return respond(res, 201, { state: true, folder_id: id });
+    }
+    if (req.method === "PUT" && folder) { folderFixtures.set(folderId, { ...folder, ...body }); return respond(res, 200, { state: true }); }
+    return respond(res, 404, {});
+  }
   if (req.url === "/email-signatures" || req.url === "/email-signatures/42") {
     const key = String(req.headers["x-api-key"] ?? "");
     const chunks: Buffer[] = [];
@@ -499,7 +526,7 @@ test("switching is automatic only for private HTTP OAuth; API keys and public pr
     expect((await standard.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(40);
     for (const response of [await keyRpc(instance.origin, "key-alpha", "tools/list")]) {
       const data = await response.json() as { result: { tools: { name: string }[] } };
-      expect(data.result.tools).toHaveLength(40);
+      expect(data.result.tools).toHaveLength(44);
       expect(data.result.tools.some((tool) => tool.name === "switch_account")).toBe(false);
     }
     const hidden = await keyRpc(instance.origin, "key-alpha", "tools/call", { name: "switch_account", arguments: { user_id: 42, confirm: true } });
@@ -1260,7 +1287,7 @@ test("dedicated and generic contact search both request the read scope", async (
 });
 
 test("metadata is available at both RFC and bare paths with CORS", async () => {
-  expect(toolAccessTable().size).toBe(44);
+  expect(toolAccessTable().size).toBe(48);
   for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
     const response = await fetch(`${mcpOrigin}${path}`);
     expect(response.status).toBe(200);
@@ -2289,6 +2316,130 @@ async function ephemeralMcp(mode: "api_key" | "both", withoutOAuth = false, allo
   }
 }
 
+function resetFolderFixtures(): void {
+  folderMode = "normal";
+  folderFixtures.clear();
+  folderFixtures.set(51, { id: 51, name: "List root", type: "ContactList", parent_id: null, items: [] });
+  folderFixtures.set(52, { id: 52, name: "List child", type: "ContactList", parent_id: 51, items: [] });
+  folderFixtures.set(61, { id: 61, name: "Templates", type: "Model", parent_id: null,
+    items: [{ id: 81, name: "Invitation", model_type: "Email", html: "x".repeat(100000) },
+      { id: 82, name: "SMS reminder", model_type: "SMS", text: "message content" }] });
+  folderFixtures.set(62, { id: 62, name: "Files", type: "File", items: [] });
+  folderFixtures.set(63, { id: 63, name: "No type", items: [] });
+}
+async function folderTool(origin: string, name: string, args: Record<string, unknown>, key = "key-alpha") {
+  const response = await keyRpc(origin, key, "tools/call", { name, arguments: args });
+  expect(response.status).toBe(200);
+  const result = await toolResult(response);
+  let data;
+  try { data = JSON.parse(result.content[0].text); } catch { data = null; }
+  return { result, data };
+}
+
+test("folder tools filter exact v5 types, page the full list and return compact mixed-channel contents", async () => {
+  resetFolderFixtures();
+  const instance = await ephemeralMcp("api_key", true, false, "public");
+  try {
+    const listed = await keyRpc(instance.origin, "key-alpha", "tools/list");
+    const tools = (await listed.json() as { result: { tools: { name: string; annotations: Record<string, boolean> }[] } }).result.tools;
+    for (const name of ["list_folders", "get_folder", "create_folder", "update_folder"]) {
+      const tool = tools.find((row) => row.name === name)!;
+      expect(tool).toBeDefined();
+      expect(tool.annotations).toMatchObject({ openWorldHint: false, readOnlyHint: !name.match(/^(create|update)/), destructiveHint: !!name.match(/^(create|update)/) });
+    }
+    const lists = await folderTool(instance.origin, "list_folders", { folder_type: "ContactList", per_page: 1, page: 2 });
+    expect(lists.result.isError).not.toBe(true);
+    expect(lists.data).toMatchObject({ total: 2, next_page: null, folders: [{ id: 52, parent_id: 51 }] });
+    const models = await folderTool(instance.origin, "list_folders", { folder_type: "Model", search: "TEMPL" });
+    expect(models.data).toMatchObject({ total: 1, folders: [{ id: 61, type: "Model" }] });
+    expect((await folderTool(instance.origin, "list_folders", { folder_type: "ContactList" }, "key-beta")).data.folders)
+      .toMatchObject([{ id: 71, name: "Other account" }]);
+    const profile = await folderTool(instance.origin, "get_folder", { folder_type: "Model", folder_id: 61, per_page: 1 });
+    expect(profile.data).toMatchObject({ total_items: 2, next_page: 2, items: [{ id: 81, model_type: "Email" }] });
+    expect(profile.result.content[0].text).not.toContain("html");
+    expect(profile.result.content[0].text.length).toBeLessThan(1500);
+    expect((await folderTool(instance.origin, "get_folder", { folder_type: "Model", folder_id: 61, page: 2, per_page: 1 })).data.items)
+      .toEqual([{ id: 82, name: "SMS reminder", model_type: "SMS" }]);
+    expect((await folderTool(instance.origin, "get_folder", { folder_type: "ContactList", folder_id: 61 })).result.isError).toBe(true);
+    folderMode = "malformed";
+    expect((await folderTool(instance.origin, "list_folders", { folder_type: "ContactList" })).result.isError).toBe(true);
+    expect((await folderTool(instance.origin, "get_folder", { folder_type: "Model", folder_id: 61 })).result.isError).toBe(true);
+  } finally { folderMode = "normal"; await closeTestServer(instance.server); }
+});
+
+test("folder creates and updates preview locally, execute once, and preserve omitted fields", async () => {
+  resetFolderFixtures();
+  const instance = await ephemeralMcp("api_key", true);
+  try {
+    const create = { folder_type: "ContactList", name: "QA root" };
+    const update = { folder_type: "Model", folder_id: 61, name: "Renamed templates" };
+    const before = folderCalls.length;
+    expect((await folderTool(instance.origin, "create_folder", create)).data).toMatchObject({ dry_run: true, would_call: { body: { type: "ContactList", name: "QA root" } } });
+    expect((await folderTool(instance.origin, "update_folder", update)).data).toMatchObject({ dry_run: true });
+    expect(folderCalls.length).toBe(before);
+    const root = await folderTool(instance.origin, "create_folder", { ...create, confirm: true });
+    expect(root.data).toMatchObject({ executed: true, folder_id: 101, folder_type: "ContactList" });
+    expect(folderCalls.slice(before)).toEqual([{ method: "POST", path: "/folders", key: "key-alpha", body: { type: "ContactList", name: "QA root" } }]);
+    const nested = await folderTool(instance.origin, "create_folder", { folder_type: "ContactList", name: "QA child", parent_id: 101, confirm: true });
+    expect(nested.data).toMatchObject({ executed: true, folder_id: 102, parent_id: 101 });
+    expect((await folderTool(instance.origin, "update_folder", { ...update, confirm: true })).data).toMatchObject({ executed: true, updated_fields: ["name"] });
+    expect(folderCalls.at(-1)).toEqual({ method: "PUT", path: "/folders/61", key: "key-alpha", body: { name: "Renamed templates" } });
+    expect(folderFixtures.get(61)?.items).toHaveLength(2);
+    expect((await folderTool(instance.origin, "update_folder", { folder_type: "ContactList", folder_id: 102, parent_id: null, confirm: true })).data.executed).toBe(true);
+    expect(folderCalls.at(-1)?.body).toEqual({ parent_id: 0 });
+    expect(folderFixtures.get(102)?.name).toBe("QA child");
+    folderMode = "unavailable";
+    for (const [name, args] of [["create_folder", create], ["update_folder", update]] as const) {
+      const start = folderCalls.length;
+      const failed = await folderTool(instance.origin, name, { ...args, confirm: true });
+      expect(failed.result.isError).toBe(true);
+      expect(folderCalls.slice(start).filter((call) => call.method !== "GET")).toHaveLength(1);
+    }
+    folderMode = "refused";
+    expect((await folderTool(instance.origin, "create_folder", { ...create, confirm: true })).result.isError).toBe(true);
+    folderMode = "malformed";
+    expect((await folderTool(instance.origin, "create_folder", { ...create, confirm: true })).result.isError).toBe(true);
+  } finally { folderMode = "normal"; await closeTestServer(instance.server); }
+});
+
+test("folder tools reject malformed changes, type mismatches, self parenting and sub-subfolders before writes", async () => {
+  resetFolderFixtures();
+  const instance = await ephemeralMcp("api_key", true);
+  try {
+    const before = folderCalls.length;
+    for (const [name, args] of [
+      ["create_folder", { folder_type: "ContactList", name: "Invalid parent type", parent_id: 61 }],
+      ["create_folder", { folder_type: "ContactList", name: "Too deep", parent_id: 52 }],
+      ["create_folder", { folder_type: "File", name: "Wrong area" }],
+      ["create_folder", { folder_type: "ContactList", name: " " }],
+      ["update_folder", { folder_type: "ContactList", folder_id: 51 }],
+      ["update_folder", { folder_type: "ContactList", folder_id: 51, parent_id: 51 }],
+      ["update_folder", { folder_type: "ContactList", folder_id: 61, name: "Wrong type" }],
+      ["update_folder", { folder_type: "ContactList", folder_id: 51, parent_id: 52 }],
+      ["get_folder", { folder_type: "Model", folder_id: -1 }],
+    ] as [string, Record<string, unknown>][]) {
+      expect((await folderTool(instance.origin, name, { ...args, confirm: true })).result.isError).toBe(true);
+    }
+    expect(folderCalls.slice(before).every((call) => call.method === "GET")).toBe(true);
+  } finally { await closeTestServer(instance.server); }
+});
+
+test("folder tools are unavailable to OAuth until the backend contract is extended, without exchange or fallback", async () => {
+  const bearer = await token("mcp:read mcp:write");
+  const listed = await rpc("tools/list", bearer);
+  const names = (await listed.json() as { result: { tools: { name: string }[] } }).result.tools.map((tool) => tool.name);
+  const before = [folderCalls.length, exchanges.length, accountControlCalls.length];
+  for (const name of ["list_folders", "get_folder", "create_folder", "update_folder"]) {
+    expect(names).not.toContain(name);
+    expect((await toolResult(await rpc("tools/call", bearer, { name, arguments: { folder_type: "Model", folder_id: 61, name: "No fallback", confirm: true } }))).isError).toBe(true);
+  }
+  expect(accountControlCalls.length).toBe(before[2]);
+  for (const [method, path] of [["GET", "/folders"], ["GET", "/folders/61"], ["POST", "/folders"], ["PUT", "/folders/61"]]) {
+    expect((await toolResult(await rpc("tools/call", bearer, { name: "magileads_request", arguments: { method, path, confirm: true } }))).isError).toBe(true);
+  }
+  expect([folderCalls.length, exchanges.length]).toEqual(before.slice(0, 2));
+});
+
 test("signature tools use the caller API key and send only confirmed changes", async () => {
   const instance = await ephemeralMcp("api_key", true);
   try {
@@ -2382,7 +2533,7 @@ test("public profile keeps dedicated tools but hides the generic passthrough", a
     expect(hiddenResult.error !== undefined || hiddenResult.result?.isError === true).toBe(true);
     expect(exchanges.length).toBe(beforeExchanges);
     const keyListed = await keyRpc(origin, "key-alpha", "tools/list");
-    expect((await keyListed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(37);
+    expect((await keyListed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(41);
   } finally {
     await close(server);
   }
@@ -2450,7 +2601,7 @@ test("custom reseller hosts work with API keys in api_key and both modes without
         expect((await initialized.json() as { result: { serverInfo: { name: string } } }).result.serverInfo.name).toBe("magileads-mcp");
         const listed = await keyRpc(origin, "key-alpha", "tools/list", undefined, { Host: host });
         expect(listed.status).toBe(200);
-        expect((await listed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(40);
+        expect((await listed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(44);
         // The hostname is an alias, not an account selector: two keys keep their identities on either host.
         for (const [key, id] of [["key-alpha", 71], ["key-beta", 72]] as const) {
           const result = await keyRpc(origin, key, "tools/call", { name: "get_account_overview", arguments: {} }, { Host: host });

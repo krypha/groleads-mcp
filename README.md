@@ -21,6 +21,7 @@ transport uses Magileads environment credentials.
 - [Tools](#tools)
 - [Copying and sharing](#copying-sharing-and-account-wide-contact-filters)
 - [Variable fallback values](#account-variable-fallback-values)
+- [Folders](#contact-list-and-message-template-folders)
 - [How targeting works](#how-targeting-works)
 - [Transports](#transports)
 - [Private OAuth account switching](#oauth-account-switching-private-integrations)
@@ -57,6 +58,10 @@ authorized target, without asserting that missing delegation is the sole cause.
 | `add_contact_to_list` | `contact_list_id`, `properties:[{field,value}]`, `confirm?` | imports one contact — **dry-run until `confirm:true`** |
 | `import_contacts_to_list` | `contact_list_id`, `contacts:[{email,first_name,…}]` (1–500), `confirm?` | imports a JSON batch in one upload — **dry-run until `confirm:true`** |
 | `create_email_model` | `name`, `subject`, `text?`, `html?`, `folder_id?`, `tags_ids?`, `confirm?` | saves a template without sending — **local dry-run until `confirm:true`** |
+| `list_folders` | `folder_type` (`ContactList` or `Model`), `search?`, `page?`, `per_page?` | folders of the requested type, with hierarchy and counts (API key or stdio) |
+| `get_folder` | `folder_id`, `folder_type`, `page?`, `per_page?` | folder metadata and compact, paged item IDs/names/types (API key or stdio) |
+| `create_folder` | `folder_type`, `name`, `parent_id?`, `confirm?` | creates a folder and returns `folder_id` after confirmation (API key or stdio) |
+| `update_folder` | `folder_id`, `folder_type`, `name?`, `parent_id?`, `confirm?` | renames or changes parent after confirmation (API key or stdio) |
 | `list_email_signatures` | `search?`, `page?`, `per_page?` | accessible signature names and IDs (API key or stdio) |
 | `get_email_signature` | `email_signature_id` | signature text, HTML and editor design (API key or stdio) |
 | `create_email_signature` | `name`, `text?`, `html?`, `json_template?`, `is_template?`, `confirm?` | saves a signature after confirmation (API key or stdio) |
@@ -88,6 +93,32 @@ authorized target, without asserting that missing delegation is the sole cause.
 | `list_api_endpoints` | `search?`, `method?`, `reads_only?`, `writes_only?`, `limit?` | `{ endpoints[] }` — authorized business endpoints and explicit scopes |
 | `magileads_get` | `path`, `query?` | raw JSON — GET any indexed endpoint (read-only) |
 | `magileads_request` | `method`, `path`, `query?`, `body?`, `confirm?` | authorized GET/POST/PUT — reads execute; **all writes dry-run until `confirm:true`**, including GET writes |
+
+## Contact-list and message-template folders
+
+Four dedicated tools manage folders using the same types as front v5: `ContactList`
+for list folders, `Model` for message-template folders, including email. `Model`
+folders can contain several channels; `get_folder` returns each item's `model_type`.
+Folder contents are compact summaries; read/edit a model through its dedicated tools
+or business endpoint. Creation of a folder does not move an existing list/model into it.
+The existing list/model updates accept `folder_id` for filing resources.
+
+`list_folders` filters the complete API list by exact type before searching and paging;
+untyped folders do not appear in both sections. `create_folder` requires an explicit
+name and type; duplicate names are allowed. Optional `parent_id` must identify an
+accessible root folder of the same type. `update_folder` applies only supplied fields:
+`name` renames it, `parent_id:null` moves it to the root (the API receives `0`).
+The API does not support sub-subfolders. No folder deletion tool is exposed.
+
+Writes preview locally until `confirm:true`, validate the relevant folders, and execute
+once without an automatic retry. Reads are paged/capped to avoid returning large HTML
+templates from a folder profile.
+
+**Available with API keys or local stdio credentials, in both tool profiles.** These
+four API routes are absent from the supplied OAuth business contract, so the tools
+are hidden/refused on OAuth connections until backend authorization is deployed.
+No fallback to another account or credential is used. See the exact routes/scopes
+and MCP follow-up in [the backend handoff](docs/folders-oauth-api-contract.md).
 
 ## Copying, sharing and account-wide contact filters
 
@@ -549,8 +580,8 @@ permission checks, error codes, and acceptance tests. It follows the backend's
 Account switching is **automatic** for HTTP OAuth (`oauth` or `both`) with
 `MCP_TOOL_PROFILE=full`. There is no activation variable and no new secret.
 OAuth clients get up to 40 tools, filtered by their scopes. API-key clients and
-stdio have 40 tools, including four signature tools. The public profile exposes
-33 tools over OAuth and 37 with API keys. No switch capability is added
+stdio have 44 tools, including four signature tools and four folder tools. The public profile exposes
+33 tools over OAuth and 41 with API keys. No switch capability is added
 to those other modes. Existing OAuth authorizations remain usable without a
 new consent page or a forced reconnection. `get_active_account` accepts
 `mcp:read` **or** `mcp:write`; listing accounts requires read, while selection and
@@ -606,7 +637,7 @@ refuse to start unless all five required OAuth settings are present.
 | --- | --- |
 | `MCP_HTTP_AUTH` | `oauth` (default), `api_key`, or `both`. |
 | `MCP_ALLOW_API_KEY_QUERY` | `false` (default); opt in to URL keys only for clients unable to send a header. |
-| `MCP_TOOL_PROFILE` | `full` (default: up to 40 tools per auth mode) or `public` (33 OAuth tools, 37 with API keys). Actual OAuth tools are filtered by scopes. |
+| `MCP_TOOL_PROFILE` | `full` (default: up to 40 OAuth tools, 44 with API keys) or `public` (33 OAuth tools, 41 with API keys). Actual OAuth tools are filtered by scopes. |
 | `OAUTH_ISSUER` | Required for OAuth modes; authorization-server issuer, equal to JWT `iss`. |
 | `OAUTH_MCP_RESOURCE` | Required for OAuth modes; primary resource URL, e.g. `https://mcp.magileads.io/mcp`. Actual OAuth host authorization comes from private resource discovery, with no local fallback. |
 | `OAUTH_API_RESOURCE` | Required for OAuth modes; API resource/audience requested during token exchange; must differ from the MCP resource. |
@@ -924,7 +955,7 @@ review materials, and test cases. Set `MCP_TOOL_PROFILE=public` for submission:
 it exposes the 33 dedicated business tools over OAuth while hiding the three generic API
 passthrough and four account-control tools. The default `full` profile exposes
 up to 40 tools for private HTTP OAuth integrations. API-key and stdio clients
-get 40 tools, with signature tools available in place of OAuth account switching.
+get 44 tools, including signature and folder tools instead of OAuth account switching.
 Connecting privately does not publish the plugin.
 
 ## Connect to a Hermes Agent

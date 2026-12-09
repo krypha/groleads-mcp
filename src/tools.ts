@@ -43,6 +43,7 @@ import {
 } from "./oauth/account-context.js";
 import { registerResourceTools } from "./resource-tools.js";
 import { registerVariableTools } from "./variable-tools.js";
+import { registerFolderTools } from "./folder-tools.js";
 import { validateReplacementProfileUpdate } from "./variable-replacements.js";
 
 const MAX_LINKS = 40;
@@ -574,6 +575,7 @@ const PUBLIC_TOOLS = new Set([
   "get_variable_replacements", "set_variable_replacements",
   "import_contacts_to_list",
   "list_email_signatures", "get_email_signature", "create_email_signature", "update_email_signature",
+  "list_folders", "get_folder", "create_folder", "update_folder",
 ]);
 
 export function isToolExposed(name: string, profile: ToolProfile): boolean {
@@ -701,6 +703,7 @@ export function registerTools(target: McpServer, allowedScopes?: readonly Scope[
 
   registerResourceTools(register, { criterionSchema, buildFilter, contactsView });
   registerVariableTools(register);
+  registerFolderTools(register);
 
   register({ scope: "mcp:read", scopeAlternatives: ["mcp:read", "mcp:write"], routes: ["(private OAuth account context)"], accountControl: true })(
     "get_active_account",

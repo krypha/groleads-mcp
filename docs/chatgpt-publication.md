@@ -17,7 +17,9 @@ décrivent la soumission « With MCP ».
    (`list_api_endpoints`, `magileads_get`, `magileads_request`) sont masqués.
    Le profil par défaut `full` expose 36 outils métier, plus 4 outils de compte
    en HTTP OAuth privé (40 au total). Les connexions par clé API ont quatre outils
-   de signatures et accèdent à 40 outils dans `full` ou 37 dans `public`.
+   de signatures et quatre outils de dossiers : 44 outils dans `full`, 41 dans `public`.
+   Les dossiers restent hors OAuth en attendant l'ouverture API décrite dans
+   [le contrat dossiers](folders-oauth-api-contract.md).
    Sur une même URL, ce profil s'applique à tous les clients HTTP.
    Garder
    `MCP_ALLOW_API_KEY_QUERY=false` pour éviter les clés dans les URL et les logs.
